@@ -138,11 +138,8 @@ const ImageFraudDetectionApp = () => {
       setImagePreview(previewDataUrl);
 
       // ✅ FIXED: DEFAULT Tesseract - auto-handles workers
-      const logger = createOcrLogger(updateProgress, updateStage);
-
       setOcrStage("Loading OCR engine...");
       const worker = await createWorker("eng", 1, {
-        logger,
         // ✅ NO MANUAL PATHS - let Tesseract handle it
       });
 

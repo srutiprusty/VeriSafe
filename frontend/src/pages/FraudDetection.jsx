@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useState, useRef, useCallback } from "react";
+import { createWorker } from "tesseract.js";
 import {
   AlertCircle,
   Upload,
@@ -11,6 +12,92 @@ import {
   FileText,
   Zap,
 } from "lucide-react";
+import { useEffect } from "react";
+
+// ✅ FIXED: Use DEFAULT Tesseract config (auto-downloads workers)
+
+async function preprocessImage(file, maxWidth = 1400) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const reader = new FileReader();
+
+    reader.onload = (e) => {
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width);
+        const cw = Math.round(img.width * scale);
+        const ch = Math.round(img.height * scale);
+
+        const canvas = document.createElement("canvas");
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext("2d");
+
+        ctx.fillStyle = "white";
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, 0, cw, ch);
+
+        try {
+          const imgData = ctx.getImageData(0, 0, cw, ch);
+          const d = imgData.data;
+          const threshold = 128;
+
+          for (let i = 0; i < d.length; i += 4) {
+            const r = d[i],
+              g = d[i + 1],
+              b = d[i + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const val = lum > threshold ? 255 : 0;
+            d[i] = d[i + 1] = d[i + 2] = val;
+            d[i + 3] = 255;
+          }
+          ctx.putImageData(imgData, 0, 0);
+        } catch (err) {
+          console.warn("Preprocessing failed:", err);
+        }
+
+        resolve(canvas);
+      };
+      img.onerror = reject;
+      img.src = e.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function parseJobFieldsFromText(text) {
+  const t = (text || "").replace(/\r/g, "\n");
+  const lines = t
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const emailMatch = t.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-z]{2,}/i);
+  const applicationEmail = emailMatch ? emailMatch[0] : "";
+
+  const companyHint = lines.find((l) =>
+    /\b(Ltd|Pvt|Private|Inc|LLC|LLP|Corporation|Corp|Technologies|Solutions|Systems|Enterprises|Company|Co\.)\b/i.test(
+      l
+    )
+  );
+  const company = companyHint || lines[0] || "";
+
+  const titleHint = lines.find((l) =>
+    /\b(Developer|Engineer|Manager|Designer|Scientist|Analyst|Lead|Full Stack|Backend|Frontend|SDE|SDET|Software|Data|DevOps|Product)\b/i.test(
+      l
+    )
+  );
+  const jobTitle = titleHint || lines[0] || "";
+
+  const paragraphs = t
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const jobDescription =
+    paragraphs.sort((a, b) => b.length - a.length)[0]?.substring(0, 500) || "";
+
+  return { jobTitle, company, applicationEmail, jobDescription, rawText: t };
+}
 
 const FraudDetectionApp = () => {
   const [mode, setMode] = useState("select"); // 'select', 'url', 'image', 'manual'
@@ -18,6 +105,19 @@ const FraudDetectionApp = () => {
   const [analysisResult, setAnalysisResult] = useState(null);
   const [urlInput, setUrlInput] = useState("");
   const [imagePreview, setImagePreview] = useState(null);
+  const [ocrProgress, setOcrProgress] = useState(0);
+  const [ocrStage, setOcrStage] = useState("");
+  const workerRef = useRef(null);
+
+  // Cleanup OCR worker on unmount or reset
+  useEffect(() => {
+    return () => {
+      if (workerRef.current) {
+        workerRef.current.terminate();
+        workerRef.current = null;
+      }
+    };
+  }, []);
 
   const [formData, setFormData] = useState({
     jobTitle: "",
@@ -45,47 +145,7 @@ const FraudDetectionApp = () => {
     const { name, value } = e.target;
     setFormData((prev) => ({ ...prev, [name]: value }));
   };
-  /* 
-  const extractFromURL = async () => {
-    if (!urlInput) return;
 
-    setLoading(true);
-    try {
-      // Simulated API call for URL scraping
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-
-      // Mock extracted data
-      const extracted = {
-        jobTitle: "Senior Full Stack Developer",
-        company: "TechCorp Solutions",
-        location: "San Francisco, CA (Remote)",
-        employmentType: "full-time",
-        requiredExperience: "senior",
-        requiredEducation: "bachelor",
-        industry: "Information Technology",
-        jobFunction: "Software Development",
-        salaryRange: "$120,000 - $160,000",
-        jobDescription:
-          "We are looking for an experienced Full Stack Developer to join our growing team...",
-        requirements:
-          "5+ years of experience with React, Node.js, and PostgreSQL",
-        benefits: "Health insurance, 401k matching, unlimited PTO",
-        companyProfile: "TechCorp is a leading software company...",
-        companyWebsite: "https://techcorp.example.com",
-        applicationEmail: "careers@techcorp.example.com",
-        hasCompanyLogo: "yes",
-        hasQuestions: "yes",
-        telecommuting: "yes",
-      };
-
-      setFormData(extracted);
-      setMode("manual");
-    } catch (error) {
-      alert("Failed to extract data from URL. Please try again.");
-    } finally {
-      setLoading(false);
-    }
-  }; */
   // replace your previous extractFromURL with this
   const extractFromURL = async () => {
     if (!urlInput) return;
@@ -148,54 +208,49 @@ const FraudDetectionApp = () => {
     }
   };
 
-  const extractFromImage = async (file) => {
+  const extractFromImage = useCallback(async (file) => {
     if (!file) return;
 
     setLoading(true);
-    const reader = new FileReader();
 
-    reader.onloadend = async () => {
-      setImagePreview(reader.result);
+    try {
+      // Preprocess the image
+      const processedImage = await preprocessImage(file);
+      setImagePreview(processedImage.toDataURL("image/png", 0.95));
 
-      try {
-        // Simulated OCR extraction
-        await new Promise((resolve) => setTimeout(resolve, 2500));
-
-        // Mock extracted data from image
-        const extracted = {
-          jobTitle: "Data Scientist",
-          company: "AI Innovations Inc",
-          location: "Boston, MA",
-          employmentType: "full-time",
-          requiredExperience: "mid",
-          requiredEducation: "master",
-          industry: "Artificial Intelligence",
-          jobFunction: "Data Science",
-          salaryRange: "$95,000 - $130,000",
-          jobDescription:
-            "Join our AI team to build cutting-edge machine learning models...",
-          requirements: "MS in Computer Science, 3+ years ML experience",
-          benefits: "Competitive salary, stock options, flexible hours",
-          companyProfile:
-            "AI Innovations is pioneering the future of technology...",
-          companyWebsite: "https://aiinnovations.example.com",
-          applicationEmail: "jobs@aiinnovations.example.com",
-          hasCompanyLogo: "yes",
-          hasQuestions: "no",
-          telecommuting: "no",
-        };
-
-        setFormData(extracted);
-        setMode("manual");
-      } catch (error) {
-        alert("Failed to extract text from image. Please try again.");
-      } finally {
-        setLoading(false);
+      // Create OCR worker if not exists
+      if (!workerRef.current) {
+        workerRef.current = await createWorker();
       }
-    };
 
-    reader.readAsDataURL(file);
-  };
+      // Run OCR
+      const {
+        data: { text },
+      } = await workerRef.current.recognize(
+        processedImage.toDataURL("image/png", 0.95)
+      );
+
+      // Parse the extracted text
+      const parsed = parseJobFieldsFromText(text);
+
+      // Update form data with parsed information
+      setFormData((prev) => ({
+        ...prev,
+        jobTitle: parsed.jobTitle || prev.jobTitle,
+        company: parsed.company || prev.company,
+        applicationEmail: parsed.applicationEmail || prev.applicationEmail,
+        jobDescription: parsed.jobDescription || prev.jobDescription,
+        // Keep other fields as they were
+      }));
+
+      setMode("manual");
+    } catch (error) {
+      console.error("OCR extraction failed:", error);
+      alert("Failed to extract text from image. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   const handleImageUpload = (e) => {
     const file = e.target.files[0];
@@ -517,6 +572,20 @@ const FraudDetectionApp = () => {
               ? "Processing image with OCR..."
               : "Analyzing for fraud..."}
           </h3>
+          {mode === "image" && ocrProgress > 0 && (
+            <div className="mb-4">
+              <div className="w-full bg-gray-200 rounded-full h-2 mb-2">
+                <div
+                  className="bg-purple-600 h-2 rounded-full transition-all duration-300"
+                  style={{ width: `${ocrProgress}%` }}
+                ></div>
+              </div>
+              <p className="text-sm text-purple-600 font-semibold">
+                {ocrProgress}%
+              </p>
+              {ocrStage && <p className="text-sm text-gray-600">{ocrStage}</p>}
+            </div>
+          )}
           <p className="text-gray-600">This may take a few moments</p>
         </div>
       </div>
