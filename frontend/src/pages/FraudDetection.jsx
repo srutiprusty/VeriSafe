@@ -1,4 +1,5 @@
-import React, { useState, useRef, useCallback } from "react";
+// FraudDetectionApp.js
+import React, { useState, useRef, useCallback, useEffect } from "react";
 import { createWorker } from "tesseract.js";
 import {
   AlertCircle,
@@ -12,9 +13,8 @@ import {
   FileText,
   Zap,
 } from "lucide-react";
-import { useEffect } from "react";
 
-// ✅ FIXED: Use DEFAULT Tesseract config (auto-downloads workers)
+/* --- preprocessImage & parseJobFieldsFromText are unchanged except small tweaks --- */
 
 async function preprocessImage(file, maxWidth = 1400) {
   return new Promise((resolve, reject) => {
@@ -65,6 +65,14 @@ async function preprocessImage(file, maxWidth = 1400) {
   });
 }
 
+/**
+ * Parse minimal fields from OCR text:
+ * - job_title
+ * - company_name
+ * - application email (to put in email_body/email_subject if found)
+ * - job_description (longest paragraph)
+ * - location and salary hints via regex heuristics
+ */
 function parseJobFieldsFromText(text) {
   const t = (text || "").replace(/\r/g, "\n");
   const lines = t
@@ -75,28 +83,61 @@ function parseJobFieldsFromText(text) {
   const emailMatch = t.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-z]{2,}/i);
   const applicationEmail = emailMatch ? emailMatch[0] : "";
 
+  // company guess: look for lines containing keywords or uppercase company-like names
   const companyHint = lines.find((l) =>
-    /\b(Ltd|Pvt|Private|Inc|LLC|LLP|Corporation|Corp|Technologies|Solutions|Systems|Enterprises|Company|Co\.)\b/i.test(
-      l
-    )
+    /\b(Ltd|Pvt|Private|Inc|LLC|LLP|Corp|Corporation|Technologies|Solutions|Systems|Company|Co\.)\b/i.test(
+      l,
+    ),
   );
   const company = companyHint || lines[0] || "";
 
+  // title guess: first line with role-like words
   const titleHint = lines.find((l) =>
-    /\b(Developer|Engineer|Manager|Designer|Scientist|Analyst|Lead|Full Stack|Backend|Frontend|SDE|SDET|Software|Data|DevOps|Product)\b/i.test(
-      l
-    )
+    /\b(Developer|Engineer|Manager|Designer|Scientist|Analyst|Lead|Full Stack|Backend|Frontend|SDE|Software|Data|DevOps|Product)\b/i.test(
+      l,
+    ),
   );
   const jobTitle = titleHint || lines[0] || "";
 
+  // longest paragraph as description
   const paragraphs = t
     .split(/\n{2,}/)
     .map((p) => p.trim())
     .filter(Boolean);
   const jobDescription =
-    paragraphs.sort((a, b) => b.length - a.length)[0]?.substring(0, 500) || "";
+    paragraphs.sort((a, b) => b.length - a.length)[0]?.substring(0, 1000) || "";
 
-  return { jobTitle, company, applicationEmail, jobDescription, rawText: t };
+  // location hint
+  const locationMatch = t.match(
+    /\b([A-Z][a-z]+(?:,\s?[A-Z]{2,3})|Remote|Work From Home|Anywhere)\b/i,
+  );
+  const location = locationMatch ? locationMatch[0] : "";
+
+  // salary hint
+  const salaryMatch = t.match(
+    /(\$\s?\d{2,3}[,\d{3}]*(?:\s?-\s?\$\s?\d{2,3}[,\d{3}]*)?)/,
+  );
+  const salary = salaryMatch ? salaryMatch[0] : "";
+
+  // email subject/body guess: if there's a sentence like "Dear Candidate" or "Interview"
+  const emailSubjectMatch = t.match(/(Interview|Invitation|Application)/i);
+  const emailSubject = emailSubjectMatch
+    ? `${emailSubjectMatch[0]} Notification`
+    : "";
+
+  const emailBodyHint = t.includes("Dear") ? t.slice(0, 500) : "";
+
+  return {
+    job_title: jobTitle,
+    company_name: company,
+    application_email: applicationEmail,
+    job_description: jobDescription,
+    location,
+    salary_raw: salary,
+    email_subject: emailSubject,
+    email_body: emailBodyHint,
+    rawText: t,
+  };
 }
 
 const FraudDetectionApp = () => {
@@ -105,11 +146,8 @@ const FraudDetectionApp = () => {
   const [analysisResult, setAnalysisResult] = useState(null);
   const [urlInput, setUrlInput] = useState("");
   const [imagePreview, setImagePreview] = useState(null);
-  const [ocrProgress, setOcrProgress] = useState(0);
-  const [ocrStage, setOcrStage] = useState("");
   const workerRef = useRef(null);
 
-  // Cleanup OCR worker on unmount or reset
   useEffect(() => {
     return () => {
       if (workerRef.current) {
@@ -119,26 +157,16 @@ const FraudDetectionApp = () => {
     };
   }, []);
 
+  // Minimal form that matches the API input you showed
   const [formData, setFormData] = useState({
-    jobTitle: "",
-    company: "",
+    job_title: "",
+    job_description: "",
+    company_name: "",
+    company_domain: "",
+    salary_raw: "",
     location: "",
-    employmentType: "",
-    requiredExperience: "",
-    requiredEducation: "",
-    industry: "",
-    jobFunction: "",
-    salaryRange: "",
-    jobDescription: "",
-    requirements: "",
-    benefits: "",
-    companyProfile: "",
-    companyWebsite: "",
-    applicationEmail: "",
-    applicationPhone: "",
-    hasCompanyLogo: "",
-    hasQuestions: "",
-    telecommuting: "",
+    email_subject: "",
+    email_body: "",
   });
 
   const handleChange = (e) => {
@@ -146,12 +174,11 @@ const FraudDetectionApp = () => {
     setFormData((prev) => ({ ...prev, [name]: value }));
   };
 
-  // replace your previous extractFromURL with this
+  // extractFromURL: try to map scraped fields to the minimal API fields
   const extractFromURL = async () => {
     if (!urlInput) return;
     setLoading(true);
     try {
-      // POST to your local scrape server (adjust host/port if deployed)
       const resp = await fetch("http://localhost:4000/api/scrape", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -170,77 +197,68 @@ const FraudDetectionApp = () => {
 
       const s = data.scraped;
 
-      // Map the server response onto your formData keys (camelCase)
       setFormData((prev) => ({
         ...prev,
-        jobTitle: s.jobTitle || prev.jobTitle || "",
-        jobDescription: (s.jobDescription || "").replace(/\s{2,}/g, " ").trim(),
-        company: s.companyName || prev.company || "",
-        companyWebsite: s.companyWebsite || prev.companyWebsite || "",
-        // put domain in a field if you need
-        // salaryRange: map salary hints
-        salaryRange:
-          prev.salaryRange ||
+        job_title: s.jobTitle || prev.job_title || "",
+        job_description:
+          (s.jobDescription || "").replace(/\s{2,}/g, " ").trim() ||
+          prev.job_description,
+        company_name: s.companyName || s.company || prev.company_name || "",
+        company_domain:
+          s.companyWebsite || s.companyDomain || prev.company_domain || "",
+        salary_raw:
+          prev.salary_raw ||
           s.salary ||
           (s.salaryHints && s.salaryHints[0]) ||
           "",
-        applicationEmail:
-          prev.applicationEmail ||
-          s.applicationEmail ||
-          (s.emails && s.emails[0]) ||
-          "",
-        // try fill companyProfile with a short snippet
-        companyProfile:
-          prev.companyProfile || (s.fullText ? s.fullText.slice(0, 400) : ""),
-        // keep raw response for debugging
+        location: s.location || prev.location || "",
+        // If scraped includes contact email / email subject/body we map them
+        email_subject: prev.email_subject || s.emailSubject || "",
+        email_body: prev.email_body || s.emailBody || "",
         scrapedRaw: s,
       }));
 
-      // switch to manual edit mode
       setMode("manual");
     } catch (error) {
       console.error("URL extraction failed:", error);
       alert(
-        "Failed to extract content from URL. Try a different URL or use manual input."
+        "Failed to extract content from URL. Try another URL or use manual input.",
       );
     } finally {
       setLoading(false);
     }
   };
 
+  // OCR extraction (image)
   const extractFromImage = useCallback(async (file) => {
     if (!file) return;
-
     setLoading(true);
-
     try {
-      // Preprocess the image
       const processedImage = await preprocessImage(file);
       setImagePreview(processedImage.toDataURL("image/png", 0.95));
 
-      // Create OCR worker if not exists
       if (!workerRef.current) {
         workerRef.current = await createWorker();
+        await workerRef.current.loadLanguage("eng");
+        await workerRef.current.initialize("eng");
       }
 
-      // Run OCR
-      const {
-        data: { text },
-      } = await workerRef.current.recognize(
-        processedImage.toDataURL("image/png", 0.95)
+      const { data } = await workerRef.current.recognize(
+        processedImage.toDataURL("image/png", 0.95),
       );
 
-      // Parse the extracted text
-      const parsed = parseJobFieldsFromText(text);
+      const parsed = parseJobFieldsFromText(data.text || "");
 
-      // Update form data with parsed information
       setFormData((prev) => ({
         ...prev,
-        jobTitle: parsed.jobTitle || prev.jobTitle,
-        company: parsed.company || prev.company,
-        applicationEmail: parsed.applicationEmail || prev.applicationEmail,
-        jobDescription: parsed.jobDescription || prev.jobDescription,
-        // Keep other fields as they were
+        job_title: parsed.job_title || prev.job_title,
+        company_name: parsed.company_name || prev.company_name,
+        job_description: parsed.job_description || prev.job_description,
+        salary_raw: parsed.salary_raw || prev.salary_raw,
+        location: parsed.location || prev.location,
+        email_subject: parsed.email_subject || prev.email_subject,
+        email_body:
+          parsed.application_email || parsed.email_body || prev.email_body,
       }));
 
       setMode("manual");
@@ -261,75 +279,94 @@ const FraudDetectionApp = () => {
     }
   };
 
-  const analyzeFraud = async () => {
+  /* const mapPredictResponse = (result) => {
+    const fraudProb = Number(result.job_fraud_probability ?? 0);
+    const emailFraudProb = Number(result.email_fraud_probability ?? 0);
+
+    return {
+      ...result,
+      isFraudulent: fraudProb >= 0.5,
+      riskLevel: fraudProb > 0.6 ? "HIGH" : fraudProb > 0.35 ? "MEDIUM" : "LOW",
+      confidence: Math.round((1 - fraudProb) * 100),
+      recommendation: result.final_recommendation || "SAFE_TO_APPLY",
+      indicators: [
+        `Job fraud probability: ${Math.round(fraudProb * 100)}%`,
+        `Company auth score: ${Number(result.company_auth_score ?? 0)}%`,
+        `Email fraud probability: ${Math.round(emailFraudProb * 100)}%`,
+        `Final recommendation: ${result.final_recommendation}`,
+      ],
+    };
+  }; */
+  const mapPredictResponse = (result) => {
+    const fraudProb = Number(result.job_fraud_probability ?? 0);
+    const emailFraudProb = Number(result.email_fraud_probability ?? 0);
+
+    return {
+      ...result,
+      isFraudulent: fraudProb >= 0.5,
+      riskLevel: fraudProb > 0.6 ? "HIGH" : fraudProb > 0.35 ? "MEDIUM" : "LOW",
+      fraudPercent: Math.round(fraudProb * 100),
+      recommendation: result.final_recommendation || "SAFE_TO_APPLY",
+    };
+  };
+  // Submit to your /predict endpoint using snake_case keys as in the screenshot
+  const submitToPredict = async () => {
     setLoading(true);
     try {
-      // Simulated ML fraud detection API call
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const payload = {
+        job_title: formData.job_title,
+        job_description: formData.job_description,
+        company_name: formData.company_name,
+        company_domain: formData.company_domain,
+        salary_raw: formData.salary_raw,
+        location: formData.location,
+        email_subject: formData.email_subject,
+        email_body: formData.email_body,
+      };
 
-      // Mock fraud analysis result
-      const fraudScore = Math.random();
-      const isFraudulent = fraudScore > 0.6;
+      const resp = await fetch("http://localhost:5000/predict", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
 
-      const indicators = [];
-      if (!formData.companyWebsite) indicators.push("Missing company website");
-      if (!formData.salaryRange)
-        indicators.push("No salary information provided");
-      if (formData.hasCompanyLogo === "no") indicators.push("No company logo");
-      if (formData.jobDescription.length < 50)
-        indicators.push("Vague job description");
-      if (
-        formData.applicationEmail.includes("gmail") ||
-        formData.applicationEmail.includes("yahoo")
-      ) {
-        indicators.push("Using free email service");
+      if (!resp.ok) {
+        const err = await resp.text();
+        throw new Error(err || "Predict API failed");
       }
 
-      setAnalysisResult({
-        isFraudulent,
-        confidence: (fraudScore * 100).toFixed(1),
-        riskLevel: isFraudulent ? "HIGH" : fraudScore > 0.4 ? "MEDIUM" : "LOW",
-        indicators,
-        recommendation: isFraudulent
-          ? "This job posting shows multiple red flags. We recommend caution and further verification."
-          : "This job posting appears legitimate, but always verify before sharing personal information.",
-      });
-    } catch (error) {
-      alert("Analysis failed. Please try again.");
+      const result = await resp.json();
+      setAnalysisResult(mapPredictResponse(result));
+    } catch (err) {
+      console.error("Predict error:", err);
+      alert("Failed to analyze. Check console for details.");
     } finally {
       setLoading(false);
     }
   };
 
+  const analyzeFraud = async () => {
+    await submitToPredict();
+  };
+
   const resetApp = () => {
     setMode("select");
     setFormData({
-      jobTitle: "",
-      company: "",
+      job_title: "",
+      job_description: "",
+      company_name: "",
+      company_domain: "",
+      salary_raw: "",
       location: "",
-      employmentType: "",
-      requiredExperience: "",
-      requiredEducation: "",
-      industry: "",
-      jobFunction: "",
-      salaryRange: "",
-      jobDescription: "",
-      requirements: "",
-      benefits: "",
-      companyProfile: "",
-      companyWebsite: "",
-      applicationEmail: "",
-      applicationPhone: "",
-      hasCompanyLogo: "",
-      hasQuestions: "",
-      telecommuting: "",
+      email_subject: "",
+      email_body: "",
     });
     setAnalysisResult(null);
     setUrlInput("");
     setImagePreview(null);
   };
 
-  // Mode Selection Screen
+  /* -------------------- RENDER -------------------- */
   if (mode === "select") {
     return (
       <div className="min-h-screen bg-gradient-to-b from-purple-50 to-white py-12 px-4">
@@ -344,7 +381,6 @@ const FraudDetectionApp = () => {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {/* URL Scraping Option */}
             <div
               onClick={() => setMode("url")}
               className="bg-white rounded-2xl shadow-xl p-8 cursor-pointer transform hover:scale-105 transition-all duration-300 hover:shadow-2xl border-2 border-transparent hover:border-purple-500"
@@ -364,7 +400,6 @@ const FraudDetectionApp = () => {
               </div>
             </div>
 
-            {/* Image OCR Option */}
             <div
               onClick={() => setMode("image")}
               className="bg-white rounded-2xl shadow-xl p-8 cursor-pointer transform hover:scale-105 transition-all duration-300 hover:shadow-2xl border-2 border-transparent hover:border-purple-500"
@@ -384,7 +419,6 @@ const FraudDetectionApp = () => {
               </div>
             </div>
 
-            {/* Manual Input Option */}
             <div
               onClick={() => setMode("manual")}
               className="bg-white rounded-2xl shadow-xl p-8 cursor-pointer transform hover:scale-105 transition-all duration-300 hover:shadow-2xl border-2 border-transparent hover:border-purple-500"
@@ -404,54 +438,12 @@ const FraudDetectionApp = () => {
               </div>
             </div>
           </div>
-
-          {/* <div className="mt-12 bg-white rounded-xl shadow-lg p-6">
-            <h3 className="text-lg font-semibold text-gray-900 mb-3">
-              How it works:
-            </h3>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="flex items-start">
-                <div className="bg-purple-100 rounded-full w-8 h-8 flex items-center justify-center mr-3 flex-shrink-0">
-                  <span className="text-purple-600 font-bold">1</span>
-                </div>
-                <div>
-                  <h4 className="font-semibold text-gray-900">Input Data</h4>
-                  <p className="text-sm text-gray-600">
-                    Choose your preferred method to input job details
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-start">
-                <div className="bg-purple-100 rounded-full w-8 h-8 flex items-center justify-center mr-3 flex-shrink-0">
-                  <span className="text-purple-600 font-bold">2</span>
-                </div>
-                <div>
-                  <h4 className="font-semibold text-gray-900">AI Analysis</h4>
-                  <p className="text-sm text-gray-600">
-                    Our ML model analyzes fraud indicators
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-start">
-                <div className="bg-purple-100 rounded-full w-8 h-8 flex items-center justify-center mr-3 flex-shrink-0">
-                  <span className="text-purple-600 font-bold">3</span>
-                </div>
-                <div>
-                  <h4 className="font-semibold text-gray-900">Get Results</h4>
-                  <p className="text-sm text-gray-600">
-                    Receive detailed fraud assessment report
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div> */}
         </div>
       </div>
     );
   }
 
-  // URL Input Mode
-  if (mode === "url" && !loading && !formData.jobTitle) {
+  if (mode === "url" && !loading) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-purple-50 to-purple-100 py-12 px-4">
         <div className="max-w-3xl mx-auto mt-8">
@@ -486,17 +478,10 @@ const FraudDetectionApp = () => {
               <button
                 onClick={extractFromURL}
                 disabled={!urlInput}
-                className="w-full bg-[#7C3AED] text-white font-bold py-4 rounded-xl text-lgshadow-lg shadow-purple-500/30 hover:shadow-xl hover:shadow-purple-500/40 hover:bg-[#6D28D9] transition-all duration-300 shadow-lg"
+                className="w-full bg-[#7C3AED] text-white font-bold py-4 rounded-xl text-lg shadow-lg hover:bg-[#6D28D9] transition-all duration-300"
               >
-                Extract & Analyze
+                Extract & Edit
               </button>
-            </div>
-
-            <div className="mt-8 bg-purple-50 rounded-xl p-4">
-              <p className="text-sm text-purple-900">
-                <strong>Supported platforms:</strong> LinkedIn, Indeed,
-                Glassdoor, Monster, and most job boards
-              </p>
             </div>
           </div>
         </div>
@@ -504,8 +489,7 @@ const FraudDetectionApp = () => {
     );
   }
 
-  // Image Upload Mode
-  if (mode === "image" && !loading && !formData.jobTitle) {
+  if (mode === "image" && !loading) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-purple-50 to-purple-100 py-12 px-4">
         <div className="max-w-3xl mx-auto mt-8">
@@ -546,61 +530,28 @@ const FraudDetectionApp = () => {
                 className="hidden"
               />
             </label>
-
-            <div className="mt-8 bg-purple-50 rounded-xl p-4">
-              <p className="text-sm text-purple-900">
-                <strong>Tips:</strong> Ensure text is clear and readable.
-                Screenshots from mobile apps work great!
-              </p>
-            </div>
           </div>
         </div>
       </div>
     );
   }
 
-  // Loading State
   if (loading) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-purple-50 to-purple-100 flex items-center justify-center px-4">
         <div className="bg-white rounded-2xl shadow-2xl p-12 text-center max-w-md">
           <Loader className="w-16 h-16 text-purple-600 animate-spin mx-auto mb-6" />
           <h3 className="text-2xl font-bold text-gray-900 mb-3">
-            {mode === "url"
-              ? "Extracting data from URL..."
-              : mode === "image"
-              ? "Processing image with OCR..."
-              : "Analyzing for fraud..."}
+            Processing...
           </h3>
-          {mode === "image" && ocrProgress > 0 && (
-            <div className="mb-4">
-              <div className="w-full bg-gray-200 rounded-full h-2 mb-2">
-                <div
-                  className="bg-purple-600 h-2 rounded-full transition-all duration-300"
-                  style={{ width: `${ocrProgress}%` }}
-                ></div>
-              </div>
-              <p className="text-sm text-purple-600 font-semibold">
-                {ocrProgress}%
-              </p>
-              {ocrStage && <p className="text-sm text-gray-600">{ocrStage}</p>}
-            </div>
-          )}
           <p className="text-gray-600">This may take a few moments</p>
         </div>
       </div>
     );
   }
 
-  // Analysis Result Display
-  if (analysisResult) {
-    const riskColor =
-      analysisResult.riskLevel === "HIGH"
-        ? "red"
-        : analysisResult.riskLevel === "MEDIUM"
-        ? "yellow"
-        : "green";
-
+  // show result returned from /predict (if any)
+  /* if (analysisResult) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-purple-50 to-purple-100 py-12 px-4">
         <div className="max-w-4xl mx-auto">
@@ -621,9 +572,23 @@ const FraudDetectionApp = () => {
                 Analysis Complete
               </h2>
               <div
-                className={`inline-block bg-${riskColor}-100 px-6 py-3 rounded-full`}
+                className={`inline-block bg-${
+                  analysisResult.riskLevel === "HIGH"
+                    ? "red"
+                    : analysisResult.riskLevel === "MEDIUM"
+                      ? "yellow"
+                      : "green"
+                }-100 px-6 py-3 rounded-full`}
               >
-                <span className={`text-2xl font-bold text-${riskColor}-700`}>
+                <span
+                  className={`text-2xl font-bold text-${
+                    analysisResult.riskLevel === "HIGH"
+                      ? "red"
+                      : analysisResult.riskLevel === "MEDIUM"
+                        ? "yellow"
+                        : "green"
+                  }-700`}
+                >
                   {analysisResult.riskLevel} RISK
                 </span>
               </div>
@@ -645,28 +610,31 @@ const FraudDetectionApp = () => {
                   Job Title
                 </h3>
                 <p className="text-xl font-semibold text-purple-600">
-                  {formData.jobTitle}
+                  {formData.job_title}
                 </p>
-                <p className="text-gray-600">{formData.company}</p>
+                <p className="text-gray-600">
+                  {formData.company_name} • {formData.location}
+                </p>
               </div>
             </div>
 
-            {analysisResult.indicators.length > 0 && (
-              <div className="mb-8 bg-red-50 border-2 border-red-200 rounded-xl p-6">
-                <h3 className="text-xl font-bold text-red-900 mb-4 flex items-center">
-                  <AlertCircle className="w-6 h-6 mr-2" />
-                  Red Flags Detected
-                </h3>
-                <ul className="space-y-2">
-                  {analysisResult.indicators.map((indicator, idx) => (
-                    <li key={idx} className="flex items-start">
-                      <span className="text-red-500 mr-2">•</span>
-                      <span className="text-red-900">{indicator}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
+            {analysisResult.indicators &&
+              analysisResult.indicators.length > 0 && (
+                <div className="mb-8 bg-red-50 border-2 border-red-200 rounded-xl p-6">
+                  <h3 className="text-xl font-bold text-red-900 mb-4 flex items-center">
+                    <AlertCircle className="w-6 h-6 mr-2" />
+                    Red Flags Detected
+                  </h3>
+                  <ul className="space-y-2">
+                    {analysisResult.indicators.map((indicator, idx) => (
+                      <li key={idx} className="flex items-start">
+                        <span className="text-red-500 mr-2">•</span>
+                        <span className="text-red-900">{indicator}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
             <div className="bg-gray-50 rounded-xl p-6 mb-8">
               <h3 className="text-xl font-bold text-gray-900 mb-3">
@@ -684,7 +652,7 @@ const FraudDetectionApp = () => {
               </button>
               <button
                 onClick={() => setAnalysisResult(null)}
-                className="flex-1 w-full bg-[#7C3AED] text-white font-bold  rounded-xl text-lgshadow-lg shadow-purple-500/30 hover:shadow-xl hover:shadow-purple-500/40 hover:bg-[#6D28D9] transition-all duration-300 shadow-lg py-3  hover:from-purple-700"
+                className="flex-1 bg-[#7C3AED] text-white font-bold py-3 rounded-xl"
               >
                 View Job Details
               </button>
@@ -693,12 +661,245 @@ const FraudDetectionApp = () => {
         </div>
       </div>
     );
-  }
+  } */
+  if (analysisResult) {
+    const r = analysisResult;
+    const riskColor =
+      r.riskLevel === "HIGH"
+        ? "red"
+        : r.riskLevel === "MEDIUM"
+          ? "yellow"
+          : "green";
 
-  // Manual Input Form
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-purple-50 to-purple-100 py-12 px-4">
+        <div className="max-w-4xl mx-auto">
+          <div className="bg-white rounded-2xl shadow-2xl p-8">
+            {/* Header */}
+            <div className="text-center mb-8">
+              <div className="flex justify-center mb-4">
+                {r.isFraudulent ? (
+                  <div className="bg-red-100 p-4 rounded-full">
+                    <XCircle className="w-16 h-16 text-red-600" />
+                  </div>
+                ) : (
+                  <div className="bg-green-100 p-4 rounded-full">
+                    <CheckCircle className="w-16 h-16 text-green-600" />
+                  </div>
+                )}
+              </div>
+              <h2 className="text-4xl font-bold text-gray-900 mb-3">
+                Analysis Complete
+              </h2>
+              <span
+                className={`inline-block bg-${riskColor}-100 text-${riskColor}-700 text-2xl font-bold px-6 py-2 rounded-full`}
+              >
+                {r.riskLevel} RISK
+              </span>
+            </div>
+
+            {/* Score Cards */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
+              <div className="bg-purple-50 rounded-xl p-4 text-center">
+                <div className="text-sm text-gray-500 mb-1">
+                  Fraud Probability
+                </div>
+                <div className="text-3xl font-bold text-purple-600">
+                  {r.fraudPercent}%
+                </div>
+              </div>
+              <div className="bg-blue-50 rounded-xl p-4 text-center">
+                <div className="text-sm text-gray-500 mb-1">Job Auth Score</div>
+                <div className="text-3xl font-bold text-blue-600">
+                  {r.job_auth_score}%
+                </div>
+              </div>
+              <div className="bg-green-50 rounded-xl p-4 text-center">
+                <div className="text-sm text-gray-500 mb-1">Company Score</div>
+                <div className="text-3xl font-bold text-green-600">
+                  {r.company_auth_score}%
+                </div>
+              </div>
+              <div className="bg-orange-50 rounded-xl p-4 text-center">
+                <div className="text-sm text-gray-500 mb-1">
+                  Email Auth Score
+                </div>
+                <div className="text-3xl font-bold text-orange-500">
+                  {r.email_auth_score}%
+                </div>
+              </div>
+            </div>
+
+            {/* Detail Rows */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8">
+              {/* Job Info */}
+              <div className="bg-gray-50 rounded-xl p-5">
+                <h3 className="font-bold text-gray-700 mb-3">Job Assessment</h3>
+                <div className="space-y-2 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Label</span>
+                    <span className="font-semibold text-gray-800">
+                      {r.job_label}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Bucket</span>
+                    <span className="font-semibold text-gray-800">
+                      {r.job_bucket}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Fraud probability</span>
+                    <span className="font-semibold text-gray-800">
+                      {(r.job_fraud_probability * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Company Info */}
+              <div className="bg-gray-50 rounded-xl p-5">
+                <h3 className="font-bold text-gray-700 mb-3">
+                  Company Assessment
+                </h3>
+                <div className="space-y-2 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Label</span>
+                    <span className="font-semibold text-gray-800">
+                      {r.company_label}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Bucket</span>
+                    <span className="font-semibold text-gray-800">
+                      {r.company_bucket}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Auth score</span>
+                    <span className="font-semibold text-gray-800">
+                      {r.company_auth_score}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Email Info */}
+              <div className="bg-gray-50 rounded-xl p-5">
+                <h3 className="font-bold text-gray-700 mb-3">
+                  Email Assessment
+                </h3>
+                <div className="space-y-2 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Interpretation</span>
+                    <span
+                      className={`font-semibold ${r.email_interpretation === "Legit" ? "text-green-600" : "text-red-600"}`}
+                    >
+                      {r.email_interpretation}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Fraud probability</span>
+                    <span className="font-semibold text-gray-800">
+                      {(r.email_fraud_probability * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Auth score</span>
+                    <span className="font-semibold text-gray-800">
+                      {r.email_auth_score}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Overall */}
+              <div className="bg-gray-50 rounded-xl p-5">
+                <h3 className="font-bold text-gray-700 mb-3">
+                  Overall Verdict
+                </h3>
+                <div className="space-y-2 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Multimodal label</span>
+                    <span className="font-semibold text-gray-800">
+                      {r.overall_multimodal_label}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Overall probability</span>
+                    <span className="font-semibold text-gray-800">
+                      {(r.overall_multimodal_probability * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Recommendation</span>
+                    <span
+                      className={`font-bold ${r.final_recommendation === "SAFE_TO_APPLY" ? "text-green-600" : "text-red-600"}`}
+                    >
+                      {r.final_recommendation}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Job Details */}
+            <div className="bg-purple-50 rounded-xl p-5 mb-8">
+              <h3 className="font-bold text-gray-700 mb-3">
+                Submitted Job Details
+              </h3>
+              <div className="grid grid-cols-2 gap-3 text-sm">
+                <div>
+                  <span className="text-gray-500">Title: </span>
+                  <span className="font-semibold">
+                    {formData.job_title || "—"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-gray-500">Company: </span>
+                  <span className="font-semibold">
+                    {formData.company_name || "—"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-gray-500">Location: </span>
+                  <span className="font-semibold">
+                    {formData.location || "—"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-gray-500">Salary: </span>
+                  <span className="font-semibold">
+                    {formData.salary_raw || "—"}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div className="flex gap-4">
+              <button
+                onClick={resetApp}
+                className="flex-1 bg-gray-200 text-gray-700 py-3 rounded-xl font-semibold hover:bg-gray-300 transition-colors"
+              >
+                Analyze Another Job
+              </button>
+              <button
+                onClick={() => setAnalysisResult(null)}
+                className="flex-1 bg-[#7C3AED] text-white font-bold py-3 rounded-xl hover:bg-[#6D28D9] transition-colors"
+              >
+                Edit & Re-analyze
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  // Manual edit form (minimal fields)
   return (
     <div className="min-h-screen bg-gradient-to-br from-purple-50 to-purple-100 py-12 px-4">
-      <div className="max-w-5xl mx-auto mt-8">
+      <div className="max-w-4xl mx-auto mt-8">
         <button
           onClick={resetApp}
           className="mb-6 text-purple-600 hover:text-purple-700 font-semibold flex items-center"
@@ -725,36 +926,51 @@ const FraudDetectionApp = () => {
               Review & Edit Job Details
             </h2>
             <p className="text-gray-600">
-              Verify the extracted information before analysis
+              Verify the extracted information before sending to the predictor
             </p>
           </div>
 
           <div className="space-y-6">
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                Job Title *
+              </label>
+              <input
+                type="text"
+                name="job_title"
+                value={formData.job_title}
+                onChange={handleChange}
+                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                placeholder="e.g., Senior Software Engineer"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                Company Name *
+              </label>
+              <input
+                type="text"
+                name="company_name"
+                value={formData.company_name}
+                onChange={handleChange}
+                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                placeholder="e.g., TechCorp Solutions"
+              />
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Job Title *
+                  Company Domain
                 </label>
                 <input
-                  type="text"
-                  name="jobTitle"
-                  value={formData.jobTitle}
+                  type="url"
+                  name="company_domain"
+                  value={formData.company_domain}
                   onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                  placeholder="e.g., Senior Software Engineer"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Company Name *
-                </label>
-                <input
-                  type="text"
-                  name="company"
-                  value={formData.company}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                  placeholder="e.g., Tech Corp Inc."
+                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                  placeholder="techcorp.com"
                 />
               </div>
               <div>
@@ -766,55 +982,24 @@ const FraudDetectionApp = () => {
                   name="location"
                   value={formData.location}
                   onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                  placeholder="e.g., New York, NY"
+                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                  placeholder="San Francisco, CA or Remote"
                 />
               </div>
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Employment Type
-                </label>
-                <select
-                  name="employmentType"
-                  value={formData.employmentType}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                >
-                  <option value="">Select type</option>
-                  <option value="full-time">Full-time</option>
-                  <option value="part-time">Part-time</option>
-                  <option value="contract">Contract</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Experience Level
-                </label>
-                <select
-                  name="requiredExperience"
-                  value={formData.requiredExperience}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                >
-                  <option value="">Select level</option>
-                  <option value="entry">Entry Level</option>
-                  <option value="mid">Mid-Senior</option>
-                  <option value="senior">Senior</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Salary Range
-                </label>
-                <input
-                  type="text"
-                  name="salaryRange"
-                  value={formData.salaryRange}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                  placeholder="e.g., $80,000 - $120,000"
-                />
-              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                Salary (raw)
+              </label>
+              <input
+                type="text"
+                name="salary_raw"
+                value={formData.salary_raw}
+                onChange={handleChange}
+                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                placeholder="e.g., $140,000 - $180,000 per year"
+              />
             </div>
 
             <div>
@@ -822,98 +1007,57 @@ const FraudDetectionApp = () => {
                 Job Description
               </label>
               <textarea
-                name="jobDescription"
-                value={formData.jobDescription}
+                name="job_description"
+                value={formData.job_description}
                 onChange={handleChange}
-                rows="4"
-                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                placeholder="Detailed job description..."
+                rows="6"
+                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                placeholder="Full job description..."
               />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Company Website
-                </label>
-                <input
-                  type="url"
-                  name="companyWebsite"
-                  value={formData.companyWebsite}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                  placeholder="https://company.com"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Application Email
-                </label>
-                <input
-                  type="email"
-                  name="applicationEmail"
-                  value={formData.applicationEmail}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                  placeholder="jobs@company.com"
-                />
-              </div>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                Email Subject (if available)
+              </label>
+              <input
+                type="text"
+                name="email_subject"
+                value={formData.email_subject}
+                onChange={handleChange}
+                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                placeholder="Interview Invitation: Senior ML Engineer Position"
+              />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Company Logo?
-                </label>
-                <select
-                  name="hasCompanyLogo"
-                  value={formData.hasCompanyLogo}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                >
-                  <option value="">Select</option>
-                  <option value="yes">Yes</option>
-                  <option value="no">No</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Screening Questions?
-                </label>
-                <select
-                  name="hasQuestions"
-                  value={formData.hasQuestions}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                >
-                  <option value="">Select</option>
-                  <option value="yes">Yes</option>
-                  <option value="no">No</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Remote Work?
-                </label>
-                <select
-                  name="telecommuting"
-                  value={formData.telecommuting}
-                  onChange={handleChange}
-                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
-                >
-                  <option value="">Select</option>
-                  <option value="yes">Yes</option>
-                  <option value="no">No</option>
-                </select>
-              </div>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                Email Body (if available)
+              </label>
+              <textarea
+                name="email_body"
+                value={formData.email_body}
+                onChange={handleChange}
+                rows="4"
+                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500"
+                placeholder="Dear Candidate, Thank you for applying..."
+              />
             </div>
 
-            <button
-              onClick={analyzeFraud}
-              className="w-full bg-[#7C3AED] text-white font-bold py-4 rounded-xl text-lgshadow-lg shadow-purple-500/30 hover:shadow-xl hover:shadow-purple-500/40 hover:bg-[#6D28D9] transition-all duration-300 shadow-lg"
-            >
-              Analyze for Fraud
-            </button>
+            <div className="flex gap-4">
+              <button
+                onClick={resetApp}
+                className="flex-1 bg-gray-200 text-gray-700 py-4 rounded-xl font-semibold hover:bg-gray-300"
+              >
+                Reset
+              </button>
+              <button
+                onClick={analyzeFraud}
+                className="flex-1 bg-[#7C3AED] text-white font-bold py-4 rounded-xl"
+              >
+                Send to Predictor
+              </button>
+            </div>
           </div>
         </div>
       </div>

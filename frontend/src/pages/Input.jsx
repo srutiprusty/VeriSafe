@@ -108,7 +108,7 @@ const Input = () => {
   };
 
   // ML-based fraud detection
-  const analyzeFraud = async (data) => {
+  /*  const analyzeFraud = async (data) => {
     setIsAnalyzing(true);
 
     // Simulate ML analysis
@@ -198,8 +198,48 @@ const Input = () => {
 
     setAnalysisResult(result);
     setIsAnalyzing(false);
-  };
+  }; */
 
+  const analyzeFraud = async (data) => {
+    try {
+      setIsAnalyzing(true);
+
+      const res = await fetch("http://localhost:5000/predict", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          job_title: data.title,
+          job_description: data.description,
+          company_name: data.company,
+          salary: data.salary,
+          location: data.location,
+        }),
+      });
+
+      const result = await res.json();
+
+      // Map backend response → your UI format
+      setAnalysisResult({
+        riskScore: Math.round(result.job_fraud_probability * 100),
+        riskLevel:
+          result.job_fraud_probability > 0.6
+            ? "High Risk"
+            : result.job_fraud_probability > 0.35
+              ? "Medium Risk"
+              : "Low Risk",
+        indicators: [{ type: "info", text: result.final_recommendation }],
+        jobData: data,
+        timestamp: new Date().toLocaleString(),
+      });
+    } catch (err) {
+      console.error(err);
+      alert("Backend error");
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
   const handleImageUpload = (e) => {
     const file = e.target.files[0];
     if (file) {
@@ -605,8 +645,8 @@ const Input = () => {
                       analysisResult.riskScore > 60
                         ? "bg-red-50 dark:bg-red-900/20 border-red-300 dark:border-red-800"
                         : analysisResult.riskScore > 35
-                        ? "bg-yellow-50 dark:bg-yellow-900/20 border-yellow-300 dark:border-yellow-800"
-                        : "bg-green-50 dark:bg-green-900/20 border-green-300 dark:border-green-800"
+                          ? "bg-yellow-50 dark:bg-yellow-900/20 border-yellow-300 dark:border-yellow-800"
+                          : "bg-green-50 dark:bg-green-900/20 border-green-300 dark:border-green-800"
                     } transition-colors`}
                   >
                     <div className="flex items-center justify-between mb-4">
@@ -622,8 +662,8 @@ const Input = () => {
                             analysisResult.riskScore > 60
                               ? "text-red-600 dark:text-red-500"
                               : analysisResult.riskScore > 35
-                              ? "text-yellow-600 dark:text-yellow-500"
-                              : "text-green-600 dark:text-green-500"
+                                ? "text-yellow-600 dark:text-yellow-500"
+                                : "text-green-600 dark:text-green-500"
                           }`}
                         >
                           {analysisResult.riskLevel}
@@ -746,8 +786,8 @@ const Input = () => {
                     {activeTab === "image"
                       ? "Extracting text from image..."
                       : activeTab === "url"
-                      ? "Scraping job details..."
-                      : "Analyzing for fraud patterns..."}
+                        ? "Scraping job details..."
+                        : "Analyzing for fraud patterns..."}
                   </p>
                 </div>
               )}
